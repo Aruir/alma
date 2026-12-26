@@ -511,6 +511,12 @@ func DisposeAgent(pid int, forceCleanup func(), deps DisposeDeps) {
 	})
 }
 
+// EndFailedStart is acp.Settings.EndFailed: the tree of an agent that failed
+// its start is ended as a session's.
+func EndFailedStart(pid int, cleanup func()) {
+	DisposeAgent(pid, cleanup, DisposeDeps{KillDeps: KillDeps{Log: func(m string) { log.Printf("%s (failed start)", m) }}})
+}
+
 func defaultRun(argv []string) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	hideWindow(cmd)

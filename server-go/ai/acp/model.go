@@ -57,6 +57,11 @@ type Settings struct {
 	Stderr io.Writer
 	// Spawn replaces starting the agent process (SpawnProcess).
 	Spawn SpawnFunc
+	// EndFailed ends an agent that fails initialize or authenticate, with
+	// what it started: nobody else can, as the model forgets it. cleanup is
+	// ForceCleanup, which alone (nil) stops only the agent, and only if it
+	// heeds SIGTERM.
+	EndFailed func(pid int, cleanup func())
 	// SpawnCwd is where the process starts when that is not the session's
 	// cwd: an SSH project's agent is ssh, started here, while session/new
 	// carries the host's path (Discord: tovelo).
@@ -556,7 +561,7 @@ func (m *Model) connectClient(ctx context.Context) error {
 	initResult, err := conn.Initialize(ctx, init)
 	if err != nil {
 		failErr := startFailure(proc, m.settings.Command, tail, err)
-		m.ForceCleanup()
+		m.endFailed()
 		return failErr
 	}
 	caps, _ := mustGet(initResult, "agentCapabilities").(*jsjson.Object)
@@ -578,11 +583,20 @@ func (m *Model) connectClient(ctx context.Context) error {
 			return nil
 		}
 		if _, err := conn.Authenticate(ctx, jsjson.Obj("methodId", methodID)); err != nil {
-			m.ForceCleanup()
+			m.endFailed()
 			return err
 		}
 	}
 	return nil
+}
+
+// endFailed is ForceCleanup for an agent that failed its start (EndFailed).
+func (m *Model) endFailed() {
+	if end := m.settings.EndFailed; end != nil {
+		end(m.AgentPID(), m.ForceCleanup)
+		return
+	}
+	m.ForceCleanup()
 }
 
 // authMethodAliases maps the auth method ids Zed's codex-acp offered, which
