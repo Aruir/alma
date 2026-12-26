@@ -6,6 +6,7 @@ import (
 	"log"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -515,14 +516,14 @@ func DisposeAgent(pid int, forceCleanup func(), deps DisposeDeps) {
 // EndFailedStart is acp.Settings.EndFailed: the tree of an agent that failed
 // its start is ended as a session's.
 func EndFailedStart(proc *acp.AgentProcess, cleanup func()) {
-	endFailedStart(proc, cleanup, DisposeDeps{GOOS: runtimeGOOS, KillDeps: KillDeps{
+	endFailedStart(proc, cleanup, DisposeDeps{GOOS: runtimeGOOS, ListProcesses: ListProcessesDetailed, KillDeps: KillDeps{
 		Signal: osSignal,
 		Log:    func(m string) { log.Printf("%s (failed start)", m) },
 	}})
 }
 
-// endFailedStart does not signal the agent by its pid: such an agent has
-// often ended by itself, and its pid can be another process's.
+// endFailedStart does not take the pid for the agent: such an agent has often
+// ended by itself, and its pid can be another process's.
 func endFailedStart(proc *acp.AgentProcess, cleanup func(), deps DisposeDeps) {
 	pid, signal := proc.PID, deps.Signal
 	if proc.ForceKill != nil {
@@ -533,12 +534,18 @@ func endFailedStart(proc *acp.AgentProcess, cleanup func(), deps DisposeDeps) {
 			return signal(p, sig)
 		}
 	}
-	if deps.GOOS == "windows" {
-		select {
-		case <-proc.Exited: // taskkill finds no tree without the agent
+	select {
+	case <-proc.Exited:
+		if deps.GOOS == "windows" { // taskkill finds no tree without the agent
 			pid = 0
-		default:
+			break
 		}
+		table := deps.ListProcesses()
+		deps.ListProcesses = func() []ProcessInfo { return table }
+		if slices.ContainsFunc(table, func(p ProcessInfo) bool { return p.Pid == pid }) {
+			pid = 0 // another process, with a tree of its own
+		}
+	default:
 	}
 	DisposeAgent(pid, cleanup, deps)
 }

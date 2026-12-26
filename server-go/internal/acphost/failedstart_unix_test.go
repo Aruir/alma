@@ -55,25 +55,26 @@ func TestFailedProbeEndsTree(t *testing.T) {
 	}
 }
 
-// An agent that refused in time is reported so, though reading the process
-// list to end it goes past the try's time.
-func TestDiscoverKeepsRefusalPastTimeout(t *testing.T) {
+// What an agent said in time is reported, though ending it goes past the
+// try's time: here by a slow process list.
+func TestDiscoverKeepsWhatAgentSaidPastTimeout(t *testing.T) {
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\nPATH=/usr/bin:/bin\nsleep 1.2\nexec ps \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	for method, answers := range map[string]string{
-		acp.MethodInitialize: `read l; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"invalid API key"}}'; read l`,
-		acp.MethodAuthenticate: `read l; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"key"}]}}'; ` +
-			`read l; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"invalid API key"}}'; read l`,
+	for _, c := range []struct{ name, script, want string }{
+		{"refuses initialize", `read l; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"invalid API key"}}'; read l`, "invalid API key"},
+		{"refuses authenticate", `read l; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"key"}]}}'; ` +
+			`read l; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"invalid API key"}}'; read l`, "invalid API key"},
+		{"closes stdout and stays", `read l; echo 'Error: invalid API key' >&2; exec 1>&-; sleep 10`, `"an-agent" failed to start: Error: invalid API key`},
 	} {
 		spawn, spawns := acp.SpawnFunc(acp.SpawnProcess), 0
 		h := g442Host(t, &spawn, &spawns)
-		_, err := h.DiscoverSession(context.Background(), ProbeLaunch{Command: "/bin/sh", Args: []string{"-c", answers}, Cwd: t.TempDir(),
+		_, err := h.DiscoverSession(context.Background(), ProbeLaunch{AcpCommand: "an-agent", Command: "/bin/sh", Args: []string{"-c", c.script}, Cwd: t.TempDir(),
 			AuthMethodID: "key", Timeout: time.Second})
-		if err == nil || err.Error() != "invalid API key" {
-			t.Errorf("%s: %v", method, err)
+		if err == nil || err.Error() != c.want {
+			t.Errorf("%s: %v", c.name, err)
 		}
 	}
 }

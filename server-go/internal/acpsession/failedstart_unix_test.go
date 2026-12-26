@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -162,10 +161,20 @@ func TestFailedStartConnectsAgain(t *testing.T) {
 	}
 }
 
-// The pid of an agent that has ended can be another process's: it is not
-// signalled, at once or after the grace, and on Windows not given to taskkill.
+// The pid of an agent that has ended can be another process's: that one, its
+// group and its children are not signalled, at once or after the grace, and
+// on Windows it is not given to taskkill.
 func TestFailedStartSparesReusedPid(t *testing.T) {
-	for _, goos := range []string{"linux", "windows"} {
+	for _, c := range []struct {
+		name, goos string
+		table      func(pid int) []ProcessInfo
+	}{
+		{"reused after the list", "linux", func(int) []ProcessInfo { return []ProcessInfo{{Pid: 1}} }},
+		{"reused before the list", "linux", func(pid int) []ProcessInfo {
+			return []ProcessInfo{{Pid: pid, Ppid: 1, Pgid: pid}, {Pid: pid + 1, Ppid: pid, Pgid: pid}}
+		}},
+		{"windows", "windows", func(int) []ProcessInfo { return nil }},
+	} {
 		p, err := acp.SpawnProcess("/bin/sh", []string{"-c", "exit 3"}, t.TempDir(), os.Environ(), io.Discard)
 		if err != nil {
 			t.Fatal(err)
@@ -174,8 +183,8 @@ func TestFailedStartSparesReusedPid(t *testing.T) {
 		var signalled []int
 		var ran [][]string
 		var later []func()
-		endFailedStart(p, func() {}, DisposeDeps{GOOS: goos,
-			ListProcesses: func() []ProcessInfo { return []ProcessInfo{{Pid: 1}} },
+		endFailedStart(p, func() { p.Stdin.Close(); p.Stdout.Close() }, DisposeDeps{GOOS: c.goos,
+			ListProcesses: func() []ProcessInfo { return c.table(p.PID) },
 			Run:           func(argv []string) { ran = append(ran, argv) },
 			KillDeps: KillDeps{
 				Signal: func(pid int, _ Signal) error { signalled = append(signalled, pid); return nil },
@@ -184,8 +193,8 @@ func TestFailedStartSparesReusedPid(t *testing.T) {
 		for _, f := range later {
 			f()
 		}
-		if slices.Contains(signalled, p.PID) || len(ran) > 0 {
-			t.Errorf("%s: pid %d is gone; signalled %v, ran %v", goos, p.PID, signalled, ran)
+		if len(signalled) > 0 || len(ran) > 0 {
+			t.Errorf("%s: pid %d is gone; signalled %v, ran %v", c.name, p.PID, signalled, ran)
 		}
 	}
 }
