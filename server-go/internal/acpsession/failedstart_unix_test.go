@@ -184,7 +184,11 @@ func TestFailedStartSparesReusedPid(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { <-p.Exited })
+		t.Cleanup(func() {
+			p.Stdin.Close()
+			p.Stdout.Close()
+			<-p.Exited
+		})
 		waitGone(t, map[string]int{"the agent": p.PID})
 		if c.script == holdsStderr {
 			select {
@@ -198,11 +202,8 @@ func TestFailedStartSparesReusedPid(t *testing.T) {
 		var signalled []int
 		var ran [][]string
 		var later []func()
-		cleanup := func() {
-			p.Stdin.Close()
-			p.Stdout.Close()
-		}
-		endFailedStart(p, cleanup, DisposeDeps{GOOS: c.goos,
+		cleaned := false
+		endFailedStart(p, func() { cleaned = true }, DisposeDeps{GOOS: c.goos,
 			ListProcesses: func() []ProcessInfo { return c.table(p.PID) },
 			Run:           func(argv []string) { ran = append(ran, argv) },
 			KillDeps: KillDeps{
@@ -214,6 +215,9 @@ func TestFailedStartSparesReusedPid(t *testing.T) {
 		}
 		if len(signalled) > 0 || len(ran) > 0 {
 			t.Errorf("%s: pid %d is gone; signalled %v, ran %v", c.name, p.PID, signalled, ran)
+		}
+		if !cleaned {
+			t.Errorf("%s: no cleanup", c.name)
 		}
 	}
 }
