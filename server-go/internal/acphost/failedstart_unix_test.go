@@ -5,6 +5,7 @@ package acphost
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -60,10 +61,13 @@ func TestFailedProbeEndsTree(t *testing.T) {
 // try's time: here by a slow process list.
 func TestDiscoverKeepsWhatAgentSaidPastTimeout(t *testing.T) {
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\nPATH=/usr/bin:/bin\nsleep 1.2\nexec ps \"$@\"\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\nPATH=/usr/bin:/bin\n: > \"$0.started\"\nsleep 1.2\nexec ps \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	listing := filepath.Join(bin, "ps.started")
+	// These errors come while the process list is read: they are not why it failed.
+	const late = `until [ -e "$0" ]; do sleep 0.05; done; for i in 1 2 3; do echo "Error: retry $i failed" >&2; done; sleep 10`
 	const offersAuth = `read l; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"key"}]}}'; read l; `
 	for _, c := range []struct {
 		name, script, want string
@@ -72,18 +76,24 @@ func TestDiscoverKeepsWhatAgentSaidPastTimeout(t *testing.T) {
 		{"refuses initialize", `read l; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"invalid API key"}}'; read l`, "invalid API key", false},
 		{"refuses authenticate", offersAuth + `echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":{"details":"auth required"}}}'; read l`,
 			"Internal error: auth required", false},
-		// The retry errors come while the process list is read: they are not why it failed.
-		{"closes stdout in initialize", `read l; echo 'Error: invalid API key' >&2; exec 1>&-; sleep 2.5; ` +
-			`for i in 1 2 3; do echo "Error: retry $i failed" >&2; done; sleep 10`,
+		{"closes stdout in initialize", `read l; echo 'Error: invalid API key' >&2; exec 1>&-; ` + late,
 			`"an-agent" failed to start: Error: invalid API key`, true},
-		{"says nothing in time", `read l; sleep 1.5; echo 'Error: retry failed' >&2; sleep 10`,
+		{"says nothing in time", `read l; ` + late,
 			`Timeout: "an-agent" did not respond. Make sure it is installed and working.`, false},
 		{"closes stdout in authenticate", offersAuth + `exec 1>&-; sleep 10`, "ACP connection closed", false},
 	} {
-		spawn, spawns := acp.SpawnFunc(acp.SpawnProcess), 0
+		_ = os.Remove(listing)
+		var stderr stderrBuf
+		spawns := 0
+		spawn := acp.SpawnFunc(func(cmd string, args []string, cwd string, env []string, w io.Writer) (*acp.AgentProcess, error) {
+			return acp.SpawnProcess(cmd, args, cwd, env, io.MultiWriter(w, &stderr))
+		})
 		h := g442Host(t, &spawn, &spawns)
-		_, err := h.DiscoverSession(context.Background(), ProbeLaunch{AcpCommand: "an-agent", Command: "/bin/sh", Args: []string{"-c", c.script}, Cwd: t.TempDir(),
+		_, err := h.DiscoverSession(context.Background(), ProbeLaunch{AcpCommand: "an-agent", Command: "/bin/sh", Args: []string{"-c", c.script, listing}, Cwd: t.TempDir(),
 			AuthMethodID: "key", Timeout: time.Second})
+		if strings.HasSuffix(c.script, late) && !strings.Contains(stderr.String(), "retry 3") {
+			t.Errorf("%s: the late errors did not come", c.name)
+		}
 		if err == nil || err.Error() != c.want {
 			t.Errorf("%s: %v", c.name, err)
 		}

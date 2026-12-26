@@ -210,14 +210,14 @@ func TestFailedStartSparesReusedPid(t *testing.T) {
 				Signal: func(pid int, _ Signal) error { signalled = append(signalled, pid); return nil },
 				After:  func(_ time.Duration, f func()) { later = append(later, f) },
 			}})
+		if !cleaned { // the next start does not wait for the grace
+			t.Errorf("%s: no cleanup on return", c.name)
+		}
 		for _, f := range later {
 			f()
 		}
 		if len(signalled) > 0 || len(ran) > 0 {
 			t.Errorf("%s: pid %d is gone; signalled %v, ran %v", c.name, p.PID, signalled, ran)
-		}
-		if !cleaned {
-			t.Errorf("%s: no cleanup", c.name)
 		}
 	}
 }
