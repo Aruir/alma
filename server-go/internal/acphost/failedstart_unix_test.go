@@ -36,7 +36,7 @@ func TestFailedProbeEndsTree(t *testing.T) {
 			spawn, spawns := acp.SpawnFunc(acp.SpawnProcess), 0
 			h := g442Host(t, &spawn, &spawns)
 			file := filepath.Join(t.TempDir(), "pid")
-			script := `/bin/sleep 60 >/dev/null 2>&1 & echo $! > "$1"; while :; do wait; done`
+			script := `/bin/sleep 60 >/dev/null 2>&1 & echo $! > "$1"; wait; /bin/sleep 60`
 			err := run(h, ProbeLaunch{Command: "/bin/sh", Args: []string{"-c", script, "agent", file}, Cwd: t.TempDir(), Timeout: time.Second})
 			if err == nil {
 				t.Fatal("the agent answered")
@@ -67,7 +67,8 @@ func TestDiscoverKeepsWhatAgentSaidPastTimeout(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	listing := filepath.Join(bin, "ps.started")
 	// These errors come while the process list is read: they are not why it failed.
-	const late = `until [ -e "$0" ]; do sleep 0.05; done; for i in 1 2 3; do echo "Error: retry $i failed" >&2; done; sleep 10`
+	const late = `n=0; until [ -e "$0" ]; do n=$((n+1)); [ $n -le 200 ] || exit 1; sleep 0.05; done; ` +
+		`for i in 1 2 3; do echo "Error: retry $i failed" >&2; done; sleep 10`
 	const offersAuth = `read l; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"key"}]}}'; read l; `
 	for _, c := range []struct {
 		name, script, want string

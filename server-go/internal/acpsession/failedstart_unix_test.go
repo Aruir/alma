@@ -25,7 +25,7 @@ const (
 	shOffersAuth  = `got; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[{"id":"key"}]}}'; `
 	shStubborn    = "trap '' TERM; " // before the child starts, which then ignores it too
 	shChild       = `/bin/sleep 60 >/dev/null 2>&1 & echo $$ $! > "$f"; `
-	shHang        = "got; while :; do wait; done"
+	shHang        = "got; wait; /bin/sleep 60"
 )
 
 func shAgent(t *testing.T, script, file string) *ModelAgent {
@@ -96,8 +96,8 @@ func TestFailedStartEndsTree(t *testing.T) {
 		return errors.As(err, &ex) && ex.Code == 3
 	}
 	const (
-		refuse0 = `got; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"no"}}'; while :; do wait; done`
-		refuse1 = `got; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no"}}'; while :; do wait; done`
+		refuse0 = `got; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"no"}}'; wait; /bin/sleep 60`
+		refuse1 = `got; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no"}}'; wait; /bin/sleep 60`
 	)
 	for _, c := range []struct {
 		name, script, method string // method: the request it fails at
@@ -202,19 +202,22 @@ func TestFailedStartSparesReusedPid(t *testing.T) {
 		var signalled []int
 		var ran [][]string
 		var later []func()
-		cleaned := false
-		endFailedStart(p, func() { cleaned = true }, DisposeDeps{GOOS: c.goos,
+		cleanups := 0
+		endFailedStart(p, func() { cleanups++ }, DisposeDeps{GOOS: c.goos,
 			ListProcesses: func() []ProcessInfo { return c.table(p.PID) },
 			Run:           func(argv []string) { ran = append(ran, argv) },
 			KillDeps: KillDeps{
 				Signal: func(pid int, _ Signal) error { signalled = append(signalled, pid); return nil },
 				After:  func(_ time.Duration, f func()) { later = append(later, f) },
 			}})
-		if !cleaned { // the next start does not wait for the grace
-			t.Errorf("%s: no cleanup on return", c.name)
+		if cleanups != 1 { // the next start does not wait for the grace
+			t.Errorf("%s: %d cleanups on return", c.name, cleanups)
 		}
 		for _, f := range later {
 			f()
+		}
+		if cleanups != 1 { // a second one would end the next start's agent
+			t.Errorf("%s: %d cleanups after the grace", c.name, cleanups)
 		}
 		if len(signalled) > 0 || len(ran) > 0 {
 			t.Errorf("%s: pid %d is gone; signalled %v, ran %v", c.name, p.PID, signalled, ran)
