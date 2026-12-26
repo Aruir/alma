@@ -4,6 +4,7 @@ package acphost
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -63,11 +64,17 @@ func TestDiscoverKeepsWhatAgentSaidPastTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	for _, c := range []struct{ name, script, want string }{
-		{"refuses initialize", `read l; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"invalid API key"}}'; read l`, "invalid API key"},
-		{"refuses authenticate", `read l; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"key"}]}}'; ` +
-			`read l; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"invalid API key"}}'; read l`, "invalid API key"},
-		{"closes stdout and stays", `read l; echo 'Error: invalid API key' >&2; exec 1>&-; sleep 10`, `"an-agent" failed to start: Error: invalid API key`},
+	const offersAuth = `read l; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"key"}]}}'; read l; `
+	for _, c := range []struct {
+		name, script, want string
+		said               bool // AcpAgentSaid
+	}{
+		{"refuses initialize", `read l; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"invalid API key"}}'; read l`, "invalid API key", false},
+		{"refuses authenticate", offersAuth + `echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":{"details":"auth required"}}}'; read l`,
+			"Internal error: auth required", false},
+		{"closes stdout in initialize", `read l; echo 'Error: invalid API key' >&2; exec 1>&-; sleep 10`,
+			`"an-agent" failed to start: Error: invalid API key`, true},
+		{"closes stdout in authenticate", offersAuth + `exec 1>&-; sleep 10`, "ACP connection closed", false},
 	} {
 		spawn, spawns := acp.SpawnFunc(acp.SpawnProcess), 0
 		h := g442Host(t, &spawn, &spawns)
@@ -75,6 +82,10 @@ func TestDiscoverKeepsWhatAgentSaidPastTimeout(t *testing.T) {
 			AuthMethodID: "key", Timeout: time.Second})
 		if err == nil || err.Error() != c.want {
 			t.Errorf("%s: %v", c.name, err)
+		}
+		var said interface{ AcpAgentSaid() bool }
+		if errors.As(err, &said) != c.said {
+			t.Errorf("%s: marked as said: %v", c.name, !c.said)
 		}
 	}
 }

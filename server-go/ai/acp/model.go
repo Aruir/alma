@@ -80,9 +80,9 @@ type AgentProcess struct {
 	PID   int
 	// Kill stops the agent (SIGTERM; TerminateProcess on Windows).
 	Kill func() error
-	// ForceKill is Kill with SIGKILL. It ends this process only, never one
-	// that has its pid since. Optional.
-	ForceKill func() error
+	// Process is the agent itself, never another process that has its pid
+	// since. It knows of the agent's end before Exited. Optional.
+	Process *os.Process
 	// Exited is closed once the process has ended and its stderr is
 	// drained; ExitStatus is then its exit code (-1 for a signal) and the
 	// signal. Both are optional.

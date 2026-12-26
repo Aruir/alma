@@ -165,25 +165,34 @@ func TestFailedStartConnectsAgain(t *testing.T) {
 // group and its children are not signalled, at once or after the grace, and
 // on Windows it is not given to taskkill.
 func TestFailedStartSparesReusedPid(t *testing.T) {
+	notReused := func(int) []ProcessInfo { return []ProcessInfo{{Pid: 1}} }
+	reused := func(pid int) []ProcessInfo {
+		return []ProcessInfo{{Pid: pid, Ppid: 1, Pgid: pid}, {Pid: pid + 1, Ppid: pid, Pgid: pid}}
+	}
+	const holdsStderr = "/bin/sleep 1 & exit 3" // Exited waits for that
 	for _, c := range []struct {
-		name, goos string
-		table      func(pid int) []ProcessInfo
+		name, goos, script string
+		table              func(pid int) []ProcessInfo
 	}{
-		{"reused after the list", "linux", func(int) []ProcessInfo { return []ProcessInfo{{Pid: 1}} }},
-		{"reused before the list", "linux", func(pid int) []ProcessInfo {
-			return []ProcessInfo{{Pid: pid, Ppid: 1, Pgid: pid}, {Pid: pid + 1, Ppid: pid, Pgid: pid}}
-		}},
-		{"windows", "windows", func(int) []ProcessInfo { return nil }},
+		{"reused after the list", "linux", "exit 3", notReused},
+		{"reused before the list", "linux", "exit 3", reused},
+		{"reused before the list, stderr open", "linux", holdsStderr, reused},
+		{"windows", "windows", "exit 3", notReused},
+		{"windows, stderr open", "windows", holdsStderr, notReused},
 	} {
-		p, err := acp.SpawnProcess("/bin/sh", []string{"-c", "exit 3"}, t.TempDir(), os.Environ(), io.Discard)
+		p, err := acp.SpawnProcess("/bin/sh", []string{"-c", c.script}, t.TempDir(), os.Environ(), io.Discard)
 		if err != nil {
 			t.Fatal(err)
 		}
-		<-p.Exited
+		waitGone(t, map[string]int{"the agent": p.PID})
 		var signalled []int
 		var ran [][]string
 		var later []func()
-		endFailedStart(p, func() { p.Stdin.Close(); p.Stdout.Close() }, DisposeDeps{GOOS: c.goos,
+		cleanup := func() {
+			p.Stdin.Close()
+			p.Stdout.Close()
+		}
+		endFailedStart(p, cleanup, DisposeDeps{GOOS: c.goos,
 			ListProcesses: func() []ProcessInfo { return c.table(p.PID) },
 			Run:           func(argv []string) { ran = append(ran, argv) },
 			KillDeps: KillDeps{

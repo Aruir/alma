@@ -62,10 +62,16 @@ func (h *Host) discoverOnce(ctx context.Context, l ProbeLaunch, timeout time.Dur
 	if h.d.Stderr != nil {
 		w = io.MultiWriter(h.d.Stderr, tail)
 	}
+	var tctx context.Context
+	inTime := false // it failed before its time was up; ending it can take longer
+	endFailed := func(proc *acp.AgentProcess, cleanup func()) {
+		inTime = tctx.Err() == nil
+		acpsession.EndFailedStart(proc, cleanup)
+	}
 	p := acp.NewProvider(acp.Settings{
 		Command: l.Command, Args: l.Args, Env: h.mgr.LaunchEnv(l.Command, l.Args, l.APIEnv),
 		Session:      jsjson.Obj("cwd", l.Cwd, "mcpServers", []any{}),
-		EndFailed:    acpsession.EndFailedStart,
+		EndFailed:    endFailed,
 		AuthMethodID: l.AuthMethodID,
 		Stderr:       w,
 		Spawn:        h.d.Spawn,
@@ -75,7 +81,7 @@ func (h *Host) discoverOnce(ctx context.Context, l ProbeLaunch, timeout time.Dur
 	defer cancel()
 	resp, err := p.InitSession(tctx, nil)
 	if err != nil {
-		timedOut := errors.Is(tctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		timedOut := !inTime && errors.Is(tctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		return nil, tail.String(), timedOut, err
 	}
 	if resp == nil {
@@ -226,10 +232,10 @@ func discoverFailure(acpCommand string, err error, stderr string, timedOut bool)
 		if exited.Stderr != "" {
 			stderr = exited.Stderr
 		}
-	case errors.As(err, &re): // before timedOut: the agent answered, ending it took the rest of the time
-		msg = re.Detail()
 	case timedOut:
 		msg = `Timeout: "` + acpCommand + `" did not respond. Make sure it is installed and working.`
+	case errors.As(err, &re):
+		msg = re.Detail()
 	}
 	if exited != nil || hiddenStart.MatchString(msg) {
 		if said := acpsession.StartupErrorText(stderr); said != "" {
