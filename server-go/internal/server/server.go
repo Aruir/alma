@@ -1327,6 +1327,10 @@ func New(cfg Config) *Server {
 	s.Providers = &providers.Service{DB: s.DB, Bridge: s.Bridge, Caps: s.Caps, NodeAddr: s.Child.Addr, WaitReady: s.waitReady, Admit: s.admitWS, ResolveSystemProxy: s.systemProxy}
 	s.Providers.ACPTest = s.acpTestGo         // G398
 	s.Providers.ACPDiscover = s.acpDiscoverGo // G442
+	s.Providers.ACPStamp = s.acpStampGo
+	if s.cfg.DataDir != "" {
+		s.Providers.ACPStampsFile = filepath.Join(s.cfg.DataDir, "acp-model-stamps.json")
+	}
 	s.Providers.CodexCatalogFile = s.codexCatalogFile
 	s.Providers.TestModel = func(providerID, modelID, typ, baseURL string) (provider.LanguageModel, error) { // B43
 		// testProvider's getAIModel call: withLLMRequestDefaults(networkFetch).
@@ -2940,6 +2944,9 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	if gatewayLimitsRegistry(s.Registry).Enabled(providers.Group) { // G19b: 9bf95173f's startGatewayLimitsRefresh
 		go (&providers.GatewayLimits{Service: s.Providers, ResolveSystemProxy: s.systemProxy}).Run(ctx, s.goReady)
+	}
+	if s.Registry.Enabled(providers.Group) && s.ACP != nil {
+		go (&providers.ACPModels{Service: s.Providers}).Run(ctx, s.goReady)
 	}
 	// The Node child stops side by side with the Go services (it is bounded
 	// by its StopTimeout): a quit is over in the time Node's own shutdown

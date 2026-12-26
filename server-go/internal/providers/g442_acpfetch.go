@@ -34,23 +34,17 @@ func (s *Service) fetchACP(ctx context.Context, db *sql.DB, row *jsonx.Object) (
 	if !ok {
 		return nil, nil, httpx.DeferBecause("acp command not a string")
 	}
-	linkedID, ok := stringOrFalsy(row.Val("acpApiProviderId"))
-	if !ok {
-		return nil, nil, httpx.DeferBecause("acp linked provider id")
+	lp, err := acpLinkedProvider(ctx, db, row)
+	if err != nil {
+		return nil, nil, err
 	}
-	if linkedID != "" && (acpCommand == "claude-code-acp" || acpCommand == "codex-acp") {
-		lp, err := providerByID(ctx, db, linkedID)
+	if lp != nil {
+		list, ok, err := s.acpLinkedModels(ctx, acpCommand, lp)
 		if err != nil {
-			return nil, nil, httpx.DeferBecause("provider row")
+			return nil, nil, err
 		}
-		if lp != nil && jsonx.Truthy(lp.Val("apiKey")) {
-			list, ok, err := s.acpLinkedModels(ctx, acpCommand, lp)
-			if err != nil {
-				return nil, nil, err
-			}
-			if ok {
-				return uniqueFetched(list), nil, nil
-			}
+		if ok {
+			return uniqueFetched(list), nil, nil
 		}
 	}
 
@@ -67,6 +61,27 @@ func (s *Service) fetchACP(ctx context.Context, db *sql.DB, row *jsonx.Object) (
 		return nil, nil, err
 	}
 	return uniqueFetched(list), nil, nil
+}
+
+// acpLinkedProvider is the API provider Claude Code or Codex is linked to,
+// whose models are its list; nil when there is none with a key.
+func acpLinkedProvider(ctx context.Context, db *sql.DB, row *jsonx.Object) (*jsonx.Object, error) {
+	linkedID, ok := stringOrFalsy(row.Val("acpApiProviderId"))
+	if !ok {
+		return nil, httpx.DeferBecause("acp linked provider id")
+	}
+	cmd := row.Val("acpCommand")
+	if linkedID == "" || (cmd != "claude-code-acp" && cmd != "codex-acp") {
+		return nil, nil
+	}
+	lp, err := providerByID(ctx, db, linkedID)
+	if err != nil {
+		return nil, httpx.DeferBecause("provider row")
+	}
+	if lp == nil || !jsonx.Truthy(lp.Val("apiKey")) {
+		return nil, nil
+	}
+	return lp, nil
 }
 
 // acpLinkedModels lists the linked provider's models: ok false falls back
@@ -494,7 +509,7 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 		caps := jsonx.NewObject()
 		caps.Set("streaming", true)
 		caps.Set("functionCalling", true)
-		list = []fetched{{id: "default", name: "Default", caps: caps}}
+		list = []fetched{{id: "default", name: "Default", caps: caps, placeholder: true}}
 	}
 	return list, nil
 }

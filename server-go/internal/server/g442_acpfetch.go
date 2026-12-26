@@ -27,6 +27,18 @@ func (s *Server) acpDiscoverGo(ctx context.Context, db *sql.DB, row *jsonx.Objec
 	return func() ([]byte, error) { return host.DiscoverSession(context.WithoutCancel(ctx), l) }, true
 }
 
+// acpStampGo is providers' ACPStamp hook: the stamp of the agent
+// acpDiscoverGo would start.
+func (s *Server) acpStampGo(ctx context.Context, db *sql.DB, row *jsonx.Object) string {
+	byID := func(ctx context.Context, id string) (*jsonx.Object, error) { return providers.ByID(ctx, db, id) }
+	host := acpPrepHost()
+	l, ok := acpLaunch(ctx, row, byID, host, os.Getwd, true)
+	if !ok {
+		return ""
+	}
+	return host.HarnessStamp(l.Command, l.Args, l.APIEnv)
+}
+
 // codexCatalogFile is codexCatalogPath() as Node's process sees it.
 func (s *Server) codexCatalogFile() string {
 	return providers.CodexCatalogPath(s.nodeGetenv("CODEX_HOME"), s.nodeHome())

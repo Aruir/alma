@@ -69,6 +69,11 @@ type Service struct {
 	// starts a throwaway agent and answers with its session/new response
 	// as JSON. ok false (or nil) leaves the fetch to Node.
 	ACPDiscover func(ctx context.Context, db *sql.DB, row *jsonx.Object) (run func() ([]byte, error), ok bool)
+	// ACPStamp names the harness an ACP provider starts, as installed now:
+	// an upgrade changes it. "" when it can't tell. ACPStampsFile keeps the
+	// one each stored model list came from (ACPModels).
+	ACPStamp      func(ctx context.Context, db *sql.DB, row *jsonx.Object) string
+	ACPStampsFile string
 	// CodexCatalogFile is codex's models_cache.json (G442; nil: none).
 	CodexCatalogFile func() string
 
@@ -78,6 +83,7 @@ type Service struct {
 
 	enabled bool
 	mu      sync.Mutex // serializes this process's provider writes
+	stampMu sync.Mutex // guards ACPStampsFile
 	fetch   *netFetcher
 }
 
