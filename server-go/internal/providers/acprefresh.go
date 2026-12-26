@@ -3,12 +3,11 @@ package providers
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"log"
-	"os"
 	"time"
 
+	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 )
 
@@ -17,15 +16,14 @@ const (
 	acpModelsEvery = 30 * time.Minute
 )
 
-// ACPModels fetches an ACP provider's model list again when its harness was
-// upgraded (alma#365: Claude Code went to a version with Opus 5.6 and the
-// list kept 5.5 until the user fetched it). Listing starts a throwaway
-// agent, so it goes by the harness's stamp, not by time.
+// ACPModels fetches a Claude Code provider's model list again when Claude
+// Code was upgraded (alma#365: one with Opus 5.6 kept showing 5.5). Listing
+// starts a throwaway agent, so it goes by Claude Code's version, not by time.
 type ACPModels struct {
 	Service *Service
-	// tried is the stamp each provider was last asked at: an agent that
-	// can't answer is not started at every check.
-	tried map[string]string
+	// failed is, by provider, the version and acpState whose agent gave no
+	// list, not to start it again at every check.
+	failed map[string]string
 }
 
 // Run checks soon after launch, then for upgrades made while Alma runs.
@@ -46,124 +44,140 @@ func (m *ACPModels) Run(ctx context.Context, ready func(ctx context.Context) err
 	}
 }
 
-// Refresh fetches the lists whose harness changed, one agent at a time. A
-// provider with no list yet is the desktop app's to fetch; one linked to an
-// API provider lists that provider's models, whatever the harness.
+// Refresh fetches the lists whose Claude Code changed, one agent at a time.
 func (m *ACPModels) Refresh(ctx context.Context) {
 	s := m.Service
 	db, err := s.db()
-	if err != nil || !s.acpFetchInGo() || s.ACPStamp == nil {
+	if err != nil || !s.acpFetchInGo() || s.ACPClaudeVersion == nil {
 		return
 	}
 	rows, err := allProviders(ctx, db)
 	if err != nil {
-		log.Printf("[ACP] Could not check the model lists: %v", err)
 		return
 	}
-	if m.tried == nil {
-		m.tried = map[string]string{}
+	if m.failed == nil {
+		m.failed = map[string]string{}
 	}
 	for _, p := range rows {
-		if ctx.Err() != nil {
-			return
-		}
-		stored, _ := p.Val("availableModels").([]any)
-		if p.Val("type") != "acp" || p.Val("enabled") == false || len(stored) == 0 {
-			continue
-		}
-		if lp, err := acpLinkedProvider(ctx, db, p); err != nil || lp != nil {
-			continue
-		}
 		id, _ := p.Val("id").(string)
-		stamp := s.ACPStamp(ctx, db, p)
-		if stamp == "" || stamp == m.tried[id] || stamp == s.acpStampOf(id) {
-			continue
-		}
-		m.tried[id] = stamp
-		n, err := s.refreshACPModels(ctx, db, p, stamp)
-		if err != nil {
-			log.Printf("[ACP] Could not refresh the models of provider %s after its agent changed: %v", id, err)
-			continue
-		}
-		log.Printf("[ACP] The agent of provider %s changed: %d models", id, n)
+		m.refresh(ctx, db, id)
 	}
 }
 
-// refreshACPModels is FetchModels' ACP half with nobody asking: an agent
-// that offers no models keeps the list there is. It answers how many models
-// are stored now.
-func (s *Service) refreshACPModels(ctx context.Context, db *sql.DB, row *jsonx.Object, stamp string) (int, error) {
-	list, er, err := s.fetchACP(ctx, db, row)
-	if err != nil {
-		return 0, err
+// refresh is FetchModels' ACP half with nobody asking: whatever goes wrong,
+// the list there is stays.
+func (m *ACPModels) refresh(ctx context.Context, db *sql.DB, id string) {
+	s := m.Service
+	p, linked, state, err := acpState(ctx, db, id) // now: the agents before this one took time
+	stored, _ := p.Val("availableModels").([]any)
+	if err != nil || p.Val("type") != "acp" || p.Val("enabled") == false || len(stored) == 0 {
+		return // the desktop app fetches the first list
 	}
-	if er != nil {
-		return 0, errors.New(jsonx.ToString(er.body.Val("error")))
+	if ids, err := existingModelMap(stored); err != nil || len(ids) != len(stored) || ids[""] != nil {
+		return // an ID twice, or none: a merge could drop what the user set on one
 	}
-	if len(list) == 1 && list[0].placeholder {
-		return 0, errors.New("it offers no models")
+	cli := s.ACPClaudeVersion(ctx, p, linked)
+	version, from := cli.Version, listVersion(stored)
+	if version == "" || m.failed[id] == version+state {
+		return
 	}
-	id, _ := row.Val("id").(string)
-	// Read again: the user may have edited the list while the agent started.
-	if row, err = providerByID(ctx, db, id); err != nil {
-		return 0, err
+	delete(m.failed, id)
+	if version == from || (from == "" && linked != nil) { // maybe linked's list
+		return
 	}
-	if row == nil {
-		return 0, errors.New("it was deleted")
+	if _, _, now, err := acpState(ctx, db, id); err != nil || now != state {
+		return // turned off, say, while the version was read
 	}
-	existing, err := existingModelMap(row.Val("availableModels"))
-	if err != nil {
-		return 0, err
+	list, er, err := s.fetchACP(ctx, db, p, linked, cli)
+	if ctx.Err() != nil || httpx.DeferWhy(err) == noACPLaunch {
+		return
 	}
-	merged := mergeFetched("acp", list, existing, row)
-	all := make([]any, len(merged))
-	for i, m := range merged {
-		all[i] = m
+	if err != nil || er != nil || len(list) == 0 {
+		m.failed[id] = version + state
+		// Not what the agent said: that may quote a key.
+		log.Printf("[ACP] Claude Code %s listed no models for provider %s; its list stays", version, id)
+		return
 	}
-	cur, err := s.storeAvailable(ctx, db, id, validModels(all))
-	if err != nil {
-		return 0, err
-	}
-	if cur == nil {
-		return 0, errors.New("it was deleted")
+	cur, err := s.storeRefreshed(ctx, db, id, state, list)
+	if err != nil { // tried again at the next check
+		log.Printf("[ACP] Could not store the models of provider %s: %v", id, err)
+		return
 	}
 	s.broadcast("provider_updated", cur)
-	s.recordACPStamp(id, stamp)
-	return len(all), nil
+	stored, _ = cur.Val("availableModels").([]any)
+	log.Printf("[ACP] Claude Code is now %s: provider %s has %d models", version, id, len(stored))
 }
 
-// acpStamps reads ACPStampsFile: provider id to the stamp of the harness its
-// stored list came from.
-func (s *Service) acpStamps() map[string]string {
-	out := map[string]string{}
-	if b, err := os.ReadFile(s.ACPStampsFile); err == nil {
-		_ = json.Unmarshal(b, &out)
+// listVersion is the Claude Code a stored list came from: "" when no model
+// has one, or they differ.
+func listVersion(stored []any) string {
+	version := ""
+	for _, e := range stored {
+		m, _ := jsonx.AsObject(e)
+		if v, _ := m.Val("claudeCodeVersion").(string); version == "" {
+			version = v
+		} else if v != "" && v != version {
+			return ""
+		}
 	}
-	return out
+	return version
 }
 
-func (s *Service) acpStampOf(id string) string {
-	s.stampMu.Lock()
-	defer s.stampMu.Unlock()
-	return s.acpStamps()[id]
-}
-
-func (s *Service) recordACPStamp(id, stamp string) {
-	if s.ACPStampsFile == "" || stamp == "" {
-		return
+// storeRefreshed merges list into provider id's models, unless it is no
+// longer in the state its agent was started in.
+func (s *Service) storeRefreshed(ctx context.Context, db *sql.DB, id, state string,
+	list []fetched) (*jsonx.Object, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
 	}
-	s.stampMu.Lock()
-	defer s.stampMu.Unlock()
-	stamps := s.acpStamps()
-	if stamps[id] == stamp {
-		return
-	}
-	stamps[id] = stamp
-	b, err := json.MarshalIndent(stamps, "", "  ")
-	if err == nil {
-		err = os.WriteFile(s.ACPStampsFile, b, 0o644)
+	defer tx.Rollback() //nolint:errcheck
+	cur, _, now, err := acpState(ctx, tx, id)
+	if err == nil && now != state {
+		err = errors.New("it was changed meanwhile")
 	}
 	if err != nil {
-		log.Printf("[ACP] Could not record which agent listed provider %s's models: %v", id, err)
+		return nil, err
 	}
+	existing, err := existingModelMap(cur.Val("availableModels"))
+	if err != nil {
+		return nil, err
+	}
+	models := keepUserModels(mergeFetched("acp", list, existing, cur), cur)
+	cur.Set("availableModels", models)
+	const update = `update "providers" set "available_models" = ? where "providers"."id" = ?`
+	if _, err := tx.ExecContext(ctx, update, jsonx.MarshalString(models), id); err != nil {
+		return nil, err
+	}
+	return cur, tx.Commit()
+}
+
+// keepUserModels adds to merged what only a fetch the user asked for may drop:
+// a model's API format, that it was added by hand though the agent offers it
+// too, and a model the user set up that the agent no longer offers.
+func keepUserModels(merged []*jsonx.Object, row *jsonx.Object) []any {
+	stored, _ := row.Val("availableModels").([]any)
+	out := make([]any, len(merged))
+	byID := make(map[string]*jsonx.Object, len(merged))
+	for i, m := range merged {
+		out[i], byID[m.Val("id").(string)] = m, m
+	}
+	for _, e := range stored {
+		m, _ := jsonx.AsObject(e)
+		id, _ := m.Val("id").(string)
+		if got := byID[id]; got != nil {
+			copyIfPresent(got, m, "apiFormat") // an agent states none
+			if jsonx.Truthy(m.Val("isManual")) {
+				copyIfPresent(got, m, "name")
+				copyIfPresent(got, m, "isManual")
+			}
+		} else if hasOwnSettings(m) || jsonx.Truthy(m.Val("apiFormat")) {
+			m = m.Clone()
+			m.Delete("claudeCodeVersion")
+			out = append(out, m)
+		}
+	}
+	return out
 }

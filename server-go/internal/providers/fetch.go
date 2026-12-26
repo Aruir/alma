@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/yetone/alma/server-go/internal/acpsession"
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
@@ -66,9 +67,11 @@ type fetched struct {
 	// live configOptions (empty effort/fast is authoritative; do not
 	// resurrect stale values via keepACPCaps).
 	probedCaps bool
-	// placeholder is the "default" model stood in for an ACP agent that
-	// offers none.
+	// placeholder is a model an ACP agent did not name: "default", standing
+	// in for an empty list, or a made-up "model-<i>".
 	placeholder bool
+	// claudeVersion is the Claude Code that offered the model ("" unknown).
+	claudeVersion string
 }
 
 // get is networkFetch: a *thrown for a rejection, errDefer for anything
@@ -296,13 +299,10 @@ func (s *Service) FetchModels(w http.ResponseWriter, r *http.Request, _ []byte, 
 		return err
 	}
 	var list []fetched
-	var warning, stamp string
+	var warning string
 	if typ == "acp" {
-		if s.ACPStamp != nil {
-			stamp = s.ACPStamp(ctx, db, row)
-		}
 		var er *early
-		if list, er, err = s.fetchACP(ctx, db, row); err != nil {
+		if list, er, err = s.fetchACP(ctx, db, row, nil, acpsession.ClaudeCliProbe{}); err != nil {
 			return err
 		}
 		if er != nil {
@@ -385,7 +385,6 @@ func (s *Service) FetchModels(w http.ResponseWriter, r *http.Request, _ []byte, 
 		return nil
 	}
 	s.broadcast("provider_updated", cur)
-	s.recordACPStamp(id, stamp)
 
 	ids := make([]any, len(toStore))
 	models := make([]any, len(toStore))
@@ -413,7 +412,8 @@ func (s *Service) FetchModels(w http.ResponseWriter, r *http.Request, _ []byte, 
 
 // mergeFetched is the list to store: the fetched models with the user's
 // per-model settings from the stored ones, then the models added by hand.
-func mergeFetched(typ string, list []fetched, existing map[string]*jsonx.Object, row *jsonx.Object) []*jsonx.Object {
+func mergeFetched(typ string, list []fetched, existing map[string]*jsonx.Object,
+	row *jsonx.Object) []*jsonx.Object {
 	fetchedIDs := map[string]bool{}
 	for _, f := range list {
 		fetchedIDs[f.id] = true
@@ -435,7 +435,11 @@ func mergeFetched(typ string, list []fetched, existing map[string]*jsonx.Object,
 		if f.apiFormat != "" {
 			o.Set("apiFormat", f.apiFormat)
 		}
-		for _, k := range []string{"capabilityOverrides", "providerOptions", "customHeaders", "extraBody", "imageGenerationMode"} {
+		if f.claudeVersion != "" {
+			o.Set("claudeCodeVersion", f.claudeVersion)
+		}
+		for _, k := range []string{"capabilityOverrides", "providerOptions", "customHeaders",
+			"extraBody", "imageGenerationMode"} {
 			copyIfPresent(o, ex, k)
 		}
 		toStore = append(toStore, o)
@@ -452,7 +456,8 @@ func mergeFetched(typ string, list []fetched, existing map[string]*jsonx.Object,
 		}
 		o := jsonx.NewObject()
 		o.Set("id", mid)
-		for _, k := range []string{"name", "isManual", "apiFormat", "capabilityOverrides", "providerOptions", "customHeaders", "extraBody", "imageGenerationMode"} {
+		for _, k := range []string{"name", "isManual", "apiFormat", "capabilityOverrides",
+			"providerOptions", "customHeaders", "extraBody", "imageGenerationMode"} {
 			copyIfPresent(o, m, k)
 		}
 		toStore = append(toStore, o)

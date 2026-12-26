@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,8 +26,13 @@ func (s *Service) acpFetchInGo() bool {
 	return s.ACPDiscover != nil && os.Getenv("ALMA_NODE_ACP_FETCH") != "1"
 }
 
-// fetchACP is fetchProviderModels' case 'acp'.
-func (s *Service) fetchACP(ctx context.Context, db *sql.DB, row *jsonx.Object) ([]fetched, *early, error) {
+// noACPLaunch is why fetchACP started no agent.
+const noACPLaunch = "acp launch"
+
+// fetchACP asks only the agent when a background check supplies a CLI.
+func (s *Service) fetchACP(ctx context.Context, db *sql.DB, row, linked *jsonx.Object,
+	cli acpsession.ClaudeCliProbe) ([]fetched, *early, error) {
+	background := cli.Version != ""
 	if !jsonx.Truthy(row.Val("acpCommand")) {
 		return nil, &early{400, errorBody("ACP command is required for ACP providers")}, nil
 	}
@@ -34,23 +40,30 @@ func (s *Service) fetchACP(ctx context.Context, db *sql.DB, row *jsonx.Object) (
 	if !ok {
 		return nil, nil, httpx.DeferBecause("acp command not a string")
 	}
-	lp, err := acpLinkedProvider(ctx, db, row)
-	if err != nil {
-		return nil, nil, err
-	}
-	if lp != nil {
-		list, ok, err := s.acpLinkedModels(ctx, acpCommand, lp)
+	if !background {
+		lp, err := acpLinkedProvider(ctx, db, row)
 		if err != nil {
 			return nil, nil, err
 		}
-		if ok {
-			return uniqueFetched(list), nil, nil
+		if lp != nil {
+			list, ok, err := s.acpLinkedModels(ctx, acpCommand, lp)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok {
+				return uniqueFetched(list), nil, nil
+			}
+		}
+		// The linked provider may have changed during the request.
+		linked, err = acpLinkedProvider(ctx, db, row)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 
-	run, ok := s.ACPDiscover(ctx, db, row)
+	run, version, ok := s.ACPDiscover(ctx, row, linked, cli)
 	if !ok {
-		return nil, nil, httpx.DeferBecause("acp launch")
+		return nil, nil, httpx.DeferBecause(noACPLaunch)
 	}
 	b, err := run()
 	if err != nil {
@@ -60,12 +73,21 @@ func (s *Service) fetchACP(ctx context.Context, db *sql.DB, row *jsonx.Object) (
 	if err != nil {
 		return nil, nil, err
 	}
-	return uniqueFetched(list), nil, nil
+	if background { // before a made-up ID can hide a real one
+		list = slices.DeleteFunc(list, func(f fetched) bool { return f.placeholder })
+	}
+	list = uniqueFetched(list)
+	for i := range list {
+		if !list[i].placeholder {
+			list[i].claudeVersion = version
+		}
+	}
+	return list, nil, nil
 }
 
 // acpLinkedProvider is the API provider Claude Code or Codex is linked to,
 // whose models are its list; nil when there is none with a key.
-func acpLinkedProvider(ctx context.Context, db *sql.DB, row *jsonx.Object) (*jsonx.Object, error) {
+func acpLinkedProvider(ctx context.Context, q querier, row *jsonx.Object) (*jsonx.Object, error) {
 	linkedID, ok := stringOrFalsy(row.Val("acpApiProviderId"))
 	if !ok {
 		return nil, httpx.DeferBecause("acp linked provider id")
@@ -74,7 +96,7 @@ func acpLinkedProvider(ctx context.Context, db *sql.DB, row *jsonx.Object) (*jso
 	if linkedID == "" || (cmd != "claude-code-acp" && cmd != "codex-acp") {
 		return nil, nil
 	}
-	lp, err := providerByID(ctx, db, linkedID)
+	lp, err := providerByID(ctx, q, linkedID)
 	if err != nil {
 		return nil, httpx.DeferBecause("provider row")
 	}
@@ -82,6 +104,16 @@ func acpLinkedProvider(ctx context.Context, db *sql.DB, row *jsonx.Object) (*jso
 		return nil, nil
 	}
 	return lp, nil
+}
+
+// acpState reads provider id (nil when it is gone), the API provider it is
+// linked to, and both as one string, which tells whether either changed.
+func acpState(ctx context.Context, q querier, id string) (
+	p, linked *jsonx.Object, state string, err error) {
+	if p, err = providerByID(ctx, q, id); err == nil {
+		linked, err = acpLinkedProvider(ctx, q, p)
+	}
+	return p, linked, p.String() + linked.String(), err
 }
 
 // acpLinkedModels lists the linked provider's models: ok false falls back
@@ -409,6 +441,7 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 		id          string
 		name        any
 		description string
+		placeholder bool
 	}
 	entries := make([]entry, 0, len(available))
 	for i, x := range available {
@@ -432,6 +465,9 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 					return nil, httpx.DeferBecause("acp model id")
 				}
 				e.id = raw
+				// An option's empty value is no ID, though it has a name.
+				e.placeholder = !jsonx.Truthy(m.Val("id")) &&
+					(m.Has("modelId") || !jsonx.Truthy(m.Val("name")))
 				if strings.Contains(raw, " ") || startsUpper(raw) {
 					e.id = acpModelID(raw)
 				}
@@ -483,7 +519,8 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 				caps.Set(k, effortCaps.Val(k))
 			}
 		}
-		list[i] = fetched{id: e.id, name: e.name, caps: caps, description: e.description, probedCaps: modelEffort != nil}
+		list[i] = fetched{id: e.id, name: e.name, caps: caps, description: e.description,
+			probedCaps: modelEffort != nil, placeholder: e.placeholder || e.id == ""}
 	}
 
 	if isCodexAcpCommand(acpCommand, acpArgs) && s.CodexCatalogFile != nil {
