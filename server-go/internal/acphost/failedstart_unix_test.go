@@ -34,8 +34,8 @@ func TestFailedProbeEndsTree(t *testing.T) {
 			spawn, spawns := acp.SpawnFunc(acp.SpawnProcess), 0
 			h := g442Host(t, &spawn, &spawns)
 			file := filepath.Join(t.TempDir(), "pid")
-			script := "/bin/sleep 60 >/dev/null 2>&1 & echo $! > " + file + "; while :; do wait; done"
-			err := run(h, ProbeLaunch{Command: "/bin/sh", Args: []string{"-c", script}, Cwd: t.TempDir(), Timeout: time.Second})
+			script := `/bin/sleep 60 >/dev/null 2>&1 & echo $! > "$1"; while :; do wait; done`
+			err := run(h, ProbeLaunch{Command: "/bin/sh", Args: []string{"-c", script, "agent", file}, Cwd: t.TempDir(), Timeout: time.Second})
 			if err == nil {
 				t.Fatal("the agent answered")
 			}
