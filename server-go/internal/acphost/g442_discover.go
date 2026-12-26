@@ -63,9 +63,16 @@ func (h *Host) discoverOnce(ctx context.Context, l ProbeLaunch, timeout time.Dur
 		w = io.MultiWriter(h.d.Stderr, tail)
 	}
 	var tctx context.Context
-	inTime := false // it failed before its time was up; ending it can take longer
+	var stderr string
+	var timedOut bool
+	// How the try failed, noted before the agent is ended: that can go past
+	// the try's time, and the agent can write more.
+	noteFailure := sync.OnceFunc(func() {
+		stderr = tail.String()
+		timedOut = errors.Is(tctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	})
 	endFailed := func(proc *acp.AgentProcess, cleanup func()) {
-		inTime = tctx.Err() == nil
+		noteFailure()
 		acpsession.EndFailedStart(proc, cleanup)
 	}
 	p := acp.NewProvider(acp.Settings{
@@ -81,8 +88,8 @@ func (h *Host) discoverOnce(ctx context.Context, l ProbeLaunch, timeout time.Dur
 	defer cancel()
 	resp, err := p.InitSession(tctx, nil)
 	if err != nil {
-		timedOut := !inTime && errors.Is(tctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
-		return nil, tail.String(), timedOut, err
+		noteFailure()
+		return nil, stderr, timedOut, err
 	}
 	if resp == nil {
 		resp = jsjson.NewObject()

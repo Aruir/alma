@@ -169,7 +169,7 @@ func TestFailedStartSparesReusedPid(t *testing.T) {
 	reused := func(pid int) []ProcessInfo {
 		return []ProcessInfo{{Pid: pid, Ppid: 1, Pgid: pid}, {Pid: pid + 1, Ppid: pid, Pgid: pid}}
 	}
-	const holdsStderr = "/bin/sleep 1 & exit 3" // Exited waits for that
+	const holdsStderr = "/bin/sleep 2 & exit 3" // Exited waits for that
 	for _, c := range []struct {
 		name, goos, script string
 		table              func(pid int) []ProcessInfo
@@ -184,7 +184,17 @@ func TestFailedStartSparesReusedPid(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { <-p.Exited })
 		waitGone(t, map[string]int{"the agent": p.PID})
+		if c.script == holdsStderr {
+			select {
+			case <-p.Exited:
+				t.Fatalf("%s: stderr is closed", c.name)
+			default:
+			}
+		} else {
+			<-p.Exited
+		}
 		var signalled []int
 		var ran [][]string
 		var later []func()
@@ -206,4 +216,25 @@ func TestFailedStartSparesReusedPid(t *testing.T) {
 			t.Errorf("%s: pid %d is gone; signalled %v, ran %v", c.name, p.PID, signalled, ran)
 		}
 	}
+}
+
+// Without a process list, so without its group, an agent that ignores SIGTERM
+// is still killed.
+func TestFailedStartKillsAgentWithoutList(t *testing.T) {
+	p, err := acp.SpawnProcess("/bin/sh", []string{"-c", "trap '' TERM; echo; exec /bin/sleep 60"}, t.TempDir(), os.Environ(), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = p.Process.Kill()
+		p.Stdin.Close()
+		p.Stdout.Close()
+	})
+	if _, err := p.Stdout.Read(make([]byte, 1)); err != nil { // it ignores SIGTERM now
+		t.Fatal(err)
+	}
+	endFailedStart(p, func() { _ = p.Kill() }, DisposeDeps{GOOS: "linux",
+		ListProcesses: func() []ProcessInfo { return nil },
+		KillDeps:      KillDeps{Signal: osSignal, After: func(_ time.Duration, f func()) { f() }}})
+	waitGone(t, map[string]int{"the agent": p.PID})
 }

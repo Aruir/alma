@@ -72,7 +72,9 @@ func TestDiscoverKeepsWhatAgentSaidPastTimeout(t *testing.T) {
 		{"refuses initialize", `read l; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"invalid API key"}}'; read l`, "invalid API key", false},
 		{"refuses authenticate", offersAuth + `echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":{"details":"auth required"}}}'; read l`,
 			"Internal error: auth required", false},
-		{"closes stdout in initialize", `read l; echo 'Error: invalid API key' >&2; exec 1>&-; sleep 10`,
+		// The three errors come while the process list is read: they are not why it failed.
+		{"closes stdout in initialize", `read l; echo 'Error: invalid API key' >&2; exec 1>&-; sleep 2.5; ` +
+			`for i in 1 2 3; do echo "Error: retry $i failed" >&2; done; sleep 10`,
 			`"an-agent" failed to start: Error: invalid API key`, true},
 		{"closes stdout in authenticate", offersAuth + `exec 1>&-; sleep 10`, "ACP connection closed", false},
 	} {
@@ -84,8 +86,8 @@ func TestDiscoverKeepsWhatAgentSaidPastTimeout(t *testing.T) {
 			t.Errorf("%s: %v", c.name, err)
 		}
 		var said interface{ AcpAgentSaid() bool }
-		if errors.As(err, &said) != c.said {
-			t.Errorf("%s: marked as said: %v", c.name, !c.said)
+		if marked := errors.As(err, &said) && said.AcpAgentSaid(); marked != c.said {
+			t.Errorf("%s: marked as said: %v", c.name, marked)
 		}
 	}
 }
