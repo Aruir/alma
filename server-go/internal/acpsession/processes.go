@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yetone/alma/server-go/ai/acp"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 )
 
@@ -513,10 +514,33 @@ func DisposeAgent(pid int, forceCleanup func(), deps DisposeDeps) {
 
 // EndFailedStart is acp.Settings.EndFailed: the tree of an agent that failed
 // its start is ended as a session's.
-func EndFailedStart(pid int, cleanup func()) {
-	DisposeAgent(pid, cleanup, DisposeDeps{KillDeps: KillDeps{
-		Log: func(m string) { log.Printf("%s (failed start)", m) },
+func EndFailedStart(proc *acp.AgentProcess, cleanup func()) {
+	endFailedStart(proc, cleanup, DisposeDeps{GOOS: runtimeGOOS, KillDeps: KillDeps{
+		Signal: osSignal,
+		Log:    func(m string) { log.Printf("%s (failed start)", m) },
 	}})
+}
+
+// endFailedStart does not signal the agent by its pid: such an agent has
+// often ended by itself, and its pid can be another process's.
+func endFailedStart(proc *acp.AgentProcess, cleanup func(), deps DisposeDeps) {
+	pid, signal := proc.PID, deps.Signal
+	if proc.ForceKill != nil {
+		deps.Signal = func(p int, sig Signal) error {
+			if p == proc.PID && sig == SIGKILL {
+				return proc.ForceKill()
+			}
+			return signal(p, sig)
+		}
+	}
+	if deps.GOOS == "windows" {
+		select {
+		case <-proc.Exited: // taskkill finds no tree without the agent
+			pid = 0
+		default:
+		}
+	}
+	DisposeAgent(pid, cleanup, deps)
 }
 
 func defaultRun(argv []string) {

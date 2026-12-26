@@ -5,8 +5,10 @@ package acpsession
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,22 +18,69 @@ import (
 	"github.com/yetone/alma/server-go/ai/acp"
 )
 
-// The parts of a shell agent. Its $1 is a file of the test's.
+// The parts of a shell agent. Its $1 is a file of the test's; got reads one
+// request and adds it to $1.got.
 const (
-	shInitialized = `read l; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{}}}'; `
-	shOffersAuth  = `read l; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[{"id":"key"}]}}'; `
-	shStubborn    = "trap '' TERM; "
-	shHang        = "while :; do wait; done"
+	shGot         = `f=$1; got() { read -r l; printf '%s\n' "$l" >> "$f.got"; }; `
+	shInitialized = `got; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{}}}'; `
+	shOffersAuth  = `got; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[{"id":"key"}]}}'; `
+	shStubborn    = "trap '' TERM; " // before the child starts, which then ignores it too
+	shChild       = `/bin/sleep 60 >/dev/null 2>&1 & echo $$ $! > "$f"; `
+	shHang        = "got; while :; do wait; done"
 )
 
 func shAgent(t *testing.T, script, file string) *ModelAgent {
 	t.Helper()
-	agent, err := ModelSpawn(ModelSpawnOptions{})(SpawnRequest{Command: "/bin/sh", Args: []string{"-c", script, "agent", file},
+	a, err := ModelSpawn(ModelSpawnOptions{})(SpawnRequest{Command: "/bin/sh", Args: []string{"-c", shGot + script, "agent", file},
 		Cwd: t.TempDir(), Config: SessionConfig{AuthMethodID: "key"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return agent.(*ModelAgent)
+	agent := a.(*ModelAgent)
+	t.Cleanup(func() { DisposeAgent(agent.Pid(), agent.Close, DisposeDeps{Immediate: true}) })
+	return agent
+}
+
+// shPids is what shChild wrote: the agent's pid and its child's.
+func shPids(t *testing.T, file string) map[string]int {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := map[string]int{}
+	for i, f := range strings.Fields(string(b)) {
+		pid, err := strconv.Atoi(f)
+		if err != nil || pid <= 1 {
+			t.Fatalf("pids %q", b)
+		}
+		tree[[]string{"the agent", "its child"}[i]] = pid
+	}
+	t.Cleanup(func() {
+		for _, pid := range tree {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	if len(tree) != 2 {
+		t.Fatalf("pids %q", b)
+	}
+	return tree
+}
+
+// waitGone waits for the end of tree, longer than the grace of 2 s.
+func waitGone(t *testing.T, tree map[string]int) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		for who, pid := range tree {
+			if syscall.Kill(pid, 0) == syscall.ESRCH {
+				delete(tree, who)
+			}
+		}
+		if len(tree) == 0 {
+			return
+		}
+	}
+	t.Errorf("still running: %v", tree)
 }
 
 // An agent that fails its start leaves nothing running, as one that got
@@ -47,77 +96,96 @@ func TestFailedStartEndsTree(t *testing.T) {
 		var ex *acp.ExitedError
 		return errors.As(err, &ex) && ex.Code == 3
 	}
+	const (
+		refuse0 = `got; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"no"}}'; while :; do wait; done`
+		refuse1 = `got; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no"}}'; while :; do wait; done`
+	)
 	for _, c := range []struct {
-		name, script string
-		failed       func(error) bool
-		dispose      bool
+		name, script, method string // method: the request it fails at
+		failed               func(error) bool
 	}{
-		{"agent ignores SIGTERM, hangs in session/new", shStubborn + shInitialized + shHang, timedOut, true},
-		{"agent ignores SIGTERM, hangs in initialize", shStubborn + shHang, timedOut, false},
-		{"agent ignores SIGTERM, refuses initialize",
-			shStubborn + `read l; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"no"}}'; ` + shHang, refused, false},
-		{"agent ignores SIGTERM, hangs in authenticate", shStubborn + shOffersAuth + shHang, timedOut, false},
-		{"agent ignores SIGTERM, refuses authenticate",
-			shStubborn + shOffersAuth + `read l; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no"}}'; ` + shHang, refused, false},
-		{"agent ends on SIGTERM, its child hangs, in session/new", shInitialized + shHang, timedOut, true},
-		{"agent ends on SIGTERM, its child hangs, in initialize", shHang, timedOut, false},
-		{"agent ends on SIGTERM, its child hangs, in authenticate", shOffersAuth + shHang, timedOut, false},
-		{"agent exits before it answers, its child hangs", "read l; exit 3", exited, false},
+		{"both ignore SIGTERM, hangs in session/new", shStubborn + shChild + shInitialized + shHang, acp.MethodSessionNew, timedOut},
+		{"both ignore SIGTERM, hangs in initialize", shStubborn + shChild + shHang, acp.MethodInitialize, timedOut},
+		{"both ignore SIGTERM, refuses initialize", shStubborn + shChild + refuse0, acp.MethodInitialize, refused},
+		{"both ignore SIGTERM, hangs in authenticate", shStubborn + shChild + shOffersAuth + shHang, acp.MethodAuthenticate, timedOut},
+		{"both ignore SIGTERM, refuses authenticate", shStubborn + shChild + shOffersAuth + refuse1, acp.MethodAuthenticate, refused},
+		{"ends on SIGTERM, hangs in session/new", shChild + shInitialized + shHang, acp.MethodSessionNew, timedOut},
+		{"ends on SIGTERM, hangs in initialize", shChild + shHang, acp.MethodInitialize, timedOut},
+		{"ends on SIGTERM, hangs in authenticate", shChild + shOffersAuth + shHang, acp.MethodAuthenticate, timedOut},
+		{"exits in initialize", shChild + "got; exit 3", acp.MethodInitialize, exited},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			file := filepath.Join(t.TempDir(), "pids")
-			agent := shAgent(t, `/bin/sleep 60 >/dev/null 2>&1 & echo $$ $! > "$1"; `+c.script, file)
+			agent := shAgent(t, c.script, file)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_, err := agent.Model().InitSession(ctx, nil)
-			b, _ := os.ReadFile(file)
-			tree := map[string]int{}
-			for i, f := range strings.Fields(string(b)) {
-				if pid, _ := strconv.Atoi(f); pid > 1 {
-					tree[[]string{"the agent", "its child"}[i]] = pid
-				}
-			}
-			defer func() {
-				for _, pid := range tree {
-					_ = syscall.Kill(pid, syscall.SIGKILL)
-				}
-			}()
-			if len(tree) != 2 {
-				t.Fatalf("pids %q", b)
-			}
+			tree := shPids(t, file)
 			if !c.failed(err) {
 				t.Errorf("error %v", err)
 			}
-			if c.dispose {
+			got, _ := os.ReadFile(file + ".got")
+			requests := strings.Split(strings.TrimSpace(string(got)), "\n")
+			if last := requests[len(requests)-1]; !strings.Contains(last, `"method":"`+c.method+`"`) {
+				t.Errorf("last request %s, want %s", last, c.method)
+			}
+			if c.method == acp.MethodSessionNew {
 				NewManager(ManagerDeps{}).DisposeLoose(agent)
 			}
-			for end := time.Now().Add(5 * time.Second); len(tree) > 0 && time.Now().Before(end); time.Sleep(50 * time.Millisecond) { // the grace is 2 s
-				for who, pid := range tree {
-					if syscall.Kill(pid, 0) == syscall.ESRCH {
-						delete(tree, who)
-					}
-				}
-			}
-			if len(tree) > 0 {
-				t.Errorf("still running: %v", tree)
-			}
+			waitGone(t, tree)
 		})
 	}
 }
 
-// After a failed start the same model starts another agent.
+// After a failed start the same model starts another agent, which outlives
+// the end of the first.
 func TestFailedStartConnectsAgain(t *testing.T) {
-	script := `if [ ! -e "$1" ]; then : > "$1"; exec cat >/dev/null; fi; ` + shInitialized +
-		`read l; echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"second"}}'; exec cat >/dev/null`
-	agent := shAgent(t, script, filepath.Join(t.TempDir(), "started"))
-	defer NewManager(ManagerDeps{}).DisposeLoose(agent)
-	for i, want := range []string{"", "second"} {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, err := agent.Model().InitSession(ctx, nil)
-		cancel()
-		if got := agent.AgentSessionID(); (err == nil) != (want != "") || got != want {
-			t.Fatalf("start %d: session %q, want %q: %v", i+1, got, want, err)
+	file := filepath.Join(t.TempDir(), "pids")
+	agent := shAgent(t, `if [ ! -e "$f" ]; then `+shStubborn+shChild+shHang+"; fi; "+shInitialized+
+		`got; echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"second"}}'; got; echo '{"jsonrpc":"2.0","id":2,"result":{}}'; got`, file)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := agent.Model().InitSession(ctx, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first start: %v", err)
+	}
+	first := shPids(t, file)
+	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := agent.Model().InitSession(ctx, nil); err != nil || agent.AgentSessionID() != "second" {
+		t.Fatalf("second start: session %q, %v", agent.AgentSessionID(), err)
+	}
+	waitGone(t, first)
+	time.Sleep(200 * time.Millisecond) // what else the first one's end does
+	if err := agent.Model().SetMode(ctx, "any"); err != nil {
+		t.Errorf("the second agent does not answer: %v", err)
+	}
+}
+
+// The pid of an agent that has ended can be another process's: it is not
+// signalled, at once or after the grace, and on Windows not given to taskkill.
+func TestFailedStartSparesReusedPid(t *testing.T) {
+	for _, goos := range []string{"linux", "windows"} {
+		p, err := acp.SpawnProcess("/bin/sh", []string{"-c", "exit 3"}, t.TempDir(), os.Environ(), io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-p.Exited
+		var signalled []int
+		var ran [][]string
+		var later []func()
+		endFailedStart(p, func() {}, DisposeDeps{GOOS: goos,
+			ListProcesses: func() []ProcessInfo { return []ProcessInfo{{Pid: 1}} },
+			Run:           func(argv []string) { ran = append(ran, argv) },
+			KillDeps: KillDeps{
+				Signal: func(pid int, _ Signal) error { signalled = append(signalled, pid); return nil },
+				After:  func(_ time.Duration, f func()) { later = append(later, f) },
+			}})
+		for _, f := range later {
+			f()
+		}
+		if slices.Contains(signalled, p.PID) || len(ran) > 0 {
+			t.Errorf("%s: pid %d is gone; signalled %v, ran %v", goos, p.PID, signalled, ran)
 		}
 	}
 }

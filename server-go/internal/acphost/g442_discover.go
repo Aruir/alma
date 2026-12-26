@@ -75,7 +75,8 @@ func (h *Host) discoverOnce(ctx context.Context, l ProbeLaunch, timeout time.Dur
 	defer cancel()
 	resp, err := p.InitSession(tctx, nil)
 	if err != nil {
-		timedOut := errors.Is(tctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		// Not tctx: ending the agent can take past its time, after the agent answered.
+		timedOut := errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil
 		return nil, tail.String(), timedOut, err
 	}
 	if resp == nil {

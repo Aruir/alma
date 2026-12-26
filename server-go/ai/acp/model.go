@@ -61,7 +61,7 @@ type Settings struct {
 	// what it started: nobody else can, as the model forgets it. cleanup is
 	// ForceCleanup, which alone (nil) stops only the agent, and only if it
 	// heeds SIGTERM.
-	EndFailed func(pid int, cleanup func())
+	EndFailed func(proc *AgentProcess, cleanup func())
 	// SpawnCwd is where the process starts when that is not the session's
 	// cwd: an SSH project's agent is ssh, started here, while session/new
 	// carries the host's path (Discord: tovelo).
@@ -80,6 +80,9 @@ type AgentProcess struct {
 	PID   int
 	// Kill stops the agent (SIGTERM; TerminateProcess on Windows).
 	Kill func() error
+	// ForceKill is Kill with SIGKILL. It ends this process only, never one
+	// that has its pid since. Optional.
+	ForceKill func() error
 	// Exited is closed once the process has ended and its stderr is
 	// drained; ExitStatus is then its exit code (-1 for a signal) and the
 	// signal. Both are optional.
@@ -592,8 +595,11 @@ func (m *Model) connectClient(ctx context.Context) error {
 
 // endFailed is ForceCleanup for an agent that failed its start (EndFailed).
 func (m *Model) endFailed() {
-	if end := m.settings.EndFailed; end != nil {
-		end(m.AgentPID(), m.ForceCleanup)
+	m.mu.Lock()
+	proc := m.proc
+	m.mu.Unlock()
+	if end := m.settings.EndFailed; end != nil && proc != nil {
+		end(proc, m.ForceCleanup)
 		return
 	}
 	m.ForceCleanup()

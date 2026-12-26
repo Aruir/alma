@@ -54,3 +54,26 @@ func TestFailedProbeEndsTree(t *testing.T) {
 		})
 	}
 }
+
+// An agent that refused in time is reported so, though reading the process
+// list to end it goes past the try's time.
+func TestDiscoverKeepsRefusalPastTimeout(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\nPATH=/usr/bin:/bin\nsleep 1.2\nexec ps \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for method, answers := range map[string]string{
+		acp.MethodInitialize: `read l; echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"invalid API key"}}'; read l`,
+		acp.MethodAuthenticate: `read l; echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"key"}]}}'; ` +
+			`read l; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"invalid API key"}}'; read l`,
+	} {
+		spawn, spawns := acp.SpawnFunc(acp.SpawnProcess), 0
+		h := g442Host(t, &spawn, &spawns)
+		_, err := h.DiscoverSession(context.Background(), ProbeLaunch{Command: "/bin/sh", Args: []string{"-c", answers}, Cwd: t.TempDir(),
+			AuthMethodID: "key", Timeout: time.Second})
+		if err == nil || err.Error() != "invalid API key" {
+			t.Errorf("%s: %v", method, err)
+		}
+	}
+}
